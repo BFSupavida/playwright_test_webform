@@ -1,0 +1,157 @@
+name: Playwright Tests
+
+# ── Triggers ────────────────────────────────────────────────────────────────
+on:
+  # Option A: Scheduled — runs every day at 03:00 AM UTC
+  schedule:
+    - cron: '0 3 * * *'
+
+  # Option B: Manual — choose browser via UI or API
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: 'Browser to run tests on'
+        required: true
+        default: 'chrome'
+        type: choice
+        options:
+          - chrome
+          - edge
+
+# ── Global environment ───────────────────────────────────────────────────────
+env:
+  NODE_VERSION: '20'
+
+# ── Job ─────────────────────────────────────────────────────────────────────
+jobs:
+  playwright-test:
+    name: 'Tests [${{ inputs.browser || ''chrome'' }}]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # ── 1. Source ────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. Node.js ───────────────────────────────────────────────────────
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      # ── 3. Dependencies ──────────────────────────────────────────────────
+      #    Failure here = environment broken → pipeline FAILS (no continue-on-error)
+      - name: Install Node.js dependencies
+        run: npm ci
+
+      # ── 4. Resolve browser ───────────────────────────────────────────────
+      #    Maps user-facing browser name → Playwright internal names
+      - name: Resolve browser configuration
+        id: browser-config
+        run: |
+          BROWSER_INPUT="${{ inputs.browser || 'chrome' }}"
+          if [ "$BROWSER_INPUT" = "edge" ]; then
+            PW_BROWSER="msedge"
+            PW_PROJECT="edge"
+          else
+            PW_BROWSER="chromium"
+            PW_PROJECT="chromium"
+          fi
+          echo "pw_browser=${PW_BROWSER}" >> "$GITHUB_OUTPUT"
+          echo "pw_project=${PW_PROJECT}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: ${BROWSER_INPUT} → browser=${PW_BROWSER}, project=${PW_PROJECT}"
+
+      # ── 5. Install browser ───────────────────────────────────────────────
+      #    Failure here = environment broken → pipeline FAILS
+      - name: Install Playwright browser and system dependencies
+        run: npx playwright install ${{ steps.browser-config.outputs.pw_browser }} --with-deps
+
+      # ── 6. Prepare output directories ───────────────────────────────────
+      - name: Create output directories
+        run: mkdir -p test-results playwright-report
+
+      # ── 7. Run tests ─────────────────────────────────────────────────────
+      #    continue-on-error: true  →  test FAILURES do NOT fail the pipeline.
+      #    Process crashes are caught in step 9 (artifact verification).
+      #    pipefail ensures playwright's exit code reaches continue-on-error
+      #    even when piped through tee.
+      - name: Run Playwright tests
+        id: run-tests
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npx playwright test \
+            --project=${{ steps.browser-config.outputs.pw_project }} \
+            2>&1 | tee test-results/console.log
+
+      # ── 8. Build report artifacts ────────────────────────────────────────
+      #    Generates log.html and report.html from Playwright output.
+      - name: Generate log.html from console output
+        if: always()
+        run: |
+          {
+            echo '<!DOCTYPE html>'
+            echo '<html lang="en">'
+            echo '<head><meta charset="UTF-8"><title>Playwright Run Log</title>'
+            echo '<style>'
+            echo '  body { font-family: monospace; background: #1e1e1e; color: #d4d4d4; padding: 2rem; margin: 0; }'
+            echo '  h2   { color: #569cd6; }'
+            echo '  pre  { white-space: pre-wrap; word-break: break-all; line-height: 1.5; }'
+            echo '  .pass { color: #4ec94e; } .fail { color: #f44747; }'
+            echo '</style></head>'
+            echo '<body>'
+            echo "<h2>Playwright Test Log &mdash; $(date -u '+%Y-%m-%d %H:%M:%S UTC')</h2>"
+            echo '<pre>'
+            cat test-results/console.log 2>/dev/null || echo '(no console log captured)'
+            echo '</pre></body></html>'
+          } > playwright-report/log.html
+
+      - name: Copy HTML report as report.html
+        if: always()
+        run: |
+          if [ -f "playwright-report/index.html" ]; then
+            cp playwright-report/index.html playwright-report/report.html
+            echo "report.html created from index.html"
+          else
+            echo "Warning: playwright-report/index.html not found — report.html will be missing"
+          fi
+
+      # ── 9. Process health check ──────────────────────────────────────────
+      #    Pipeline FAILS only when the test *process* never completed:
+      #      - Config/syntax error  → Playwright exits before writing output.xml
+      #      - Missing required file → npm ci / playwright install already failed
+      #      - Reporter crash        → output.xml absent
+      #    Individual test failures are NOT caught here (output.xml is always
+      #    written even when tests fail).
+      - name: Verify test process completed (fail on process crash)
+        if: always()
+        run: |
+          MISSING=()
+          [ ! -f "test-results/output.xml"    ] && MISSING+=("test-results/output.xml")
+          [ ! -f "playwright-report/log.html"  ] && MISSING+=("playwright-report/log.html")
+          [ ! -f "playwright-report/index.html"] && MISSING+=("playwright-report/index.html")
+
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "::error::Required artifacts not found: ${MISSING[*]}"
+            echo "::error::The test *process* crashed before finishing. Review logs above."
+            exit 1
+          fi
+
+          echo "All required artifacts present."
+          echo "Individual test failures do NOT fail this pipeline — check report.html for details."
+
+      # ── 10. Upload artifacts ─────────────────────────────────────────────
+      #     Uploads log.html, report.html, and output.xml as a single artifact.
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results-${{ inputs.browser || 'chrome' }}-run${{ github.run_number }}
+          path: |
+            playwright-report/log.html
+            playwright-report/report.html
+            test-results/output.xml
+          if-no-files-found: warn
+          retention-days: 30

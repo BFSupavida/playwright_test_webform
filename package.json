@@ -1,0 +1,15 @@
+{
+  "name": "playwright-test-entropic",
+  "version": "1.0.0",
+  "description": "Playwright TypeScript test suite for Selenium web form",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}
